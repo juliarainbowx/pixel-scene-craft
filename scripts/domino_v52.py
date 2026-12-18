@@ -87,7 +87,18 @@ def make_double_key_guide(color_im: Image.Image, hard_mask: np.ndarray | None, b
 
 
 def extract_tile_256x144(raw_path: Path, method: str = "box") -> Tuple[Image.Image, float | None]:
-    """Extract logical 256x144 tile from 16:9 NB3 output via Box downsample or phase-locked 3x3 median."""
+    """Check the returned composition before mapping a built-in generation to the grid."""
+    with Image.open(raw_path) as raw:
+        w, h = raw.size
+        # Allow rounding to model-supported image dimensions, but do not squash 3:2 to 16:9.
+        if w < TILE_W or h < TILE_H or abs((w / h) / (16 / 9) - 1) > 0.015:
+            raise ValueError(f"Expected a full 16:9 tile, got {w}x{h}. Regenerate with the guide.")
+        if raw.convert("RGBA").getchannel("A").getextrema()[0] < 255:
+            raise ValueError("Scene tiles must be opaque. Use the sprite path for transparent props.")
+        if (w, h) == (TILE_W, TILE_H):
+            return raw.convert("RGB"), None
+        if method == "median" and min(w / TILE_W, h / TILE_H) < 3:
+            raise ValueError("Median sampling needs at least 3x resolution. Use --extract box.")
     if method == "median":
         from asset_extractor_v2 import extract_virtual_grid
 
@@ -108,10 +119,8 @@ def apply_shift_edge_pad(arr: np.ndarray, dx: int, dy: int) -> np.ndarray:
 
 
 def box_extract_256x144(raw_path: Path) -> Image.Image:
-    """Exact Box downsample any 16:9 NB3 output (1344x756 or 2K) to logical 256x144."""
+    """Downsample from the actual returned dimensions without a second resampling pass."""
     im = Image.open(raw_path).convert("RGB")
-    if im.size != (SCALE_W, SCALE_H):
-        im = im.resize((SCALE_W, SCALE_H), Image.Resampling.BOX)
     return im.resize((TILE_W, TILE_H), Image.Resampling.BOX)
 
 
@@ -267,6 +276,10 @@ def cmd_init(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     guide_im = Image.open(args.guide).convert("RGB")
     w, h = guide_im.size
+    if w < TILE_W or h < TILE_H:
+        raise ValueError("The layout must be at least 256x144 logical pixels.")
+    if (out_dir / "plan.json").exists():
+        raise FileExistsError("This scene already has a plan. Resume it or choose a new directory.")
     hard_mask = np.array(Image.open(args.hard_mask).convert("L")) if args.hard_mask else None
 
     if args.double_key:
@@ -387,6 +400,9 @@ def cmd_restitch(args: argparse.Namespace) -> None:
     margin = int(args.margin)
 
     # Group committed tiles by grid (row, col)
+    missing = [t["name"] for t in plan["tiles"] if not t.get("committed")]
+    if missing:
+        raise ValueError(f"Unpainted tiles: {', '.join(missing)}. Preview working_canvas.png instead.")
     grid: Dict[Tuple[int, int], Dict] = {}
     for t in plan["tiles"]:
         if t.get("committed"):
